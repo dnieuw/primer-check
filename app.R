@@ -8,6 +8,7 @@ library(plotly)
 library(lubridate)
 library(rhandsontable)
 library(Biostrings)
+library(pwalign)
 library(ape)
 
 options(shiny.maxRequestSize=100*1024^2)
@@ -120,6 +121,63 @@ ui <- dashboardPage(skin = "red",
 )
 
 server <- function(input, output, session) {
+
+  validate_fasta <- function(fasta_file) {
+    if (is.null(fasta_file) || !nzchar(fasta_file) || !file.exists(fasta_file)) {
+      stop("Please upload an existing FASTA alignment file.", call. = FALSE)
+    }
+
+    seqs <- tryCatch(
+      readDNAStringSet(fasta_file),
+      error = function(e) NULL
+    )
+
+    if (is.null(seqs) || length(seqs) == 0) {
+      stop("The uploaded file is not valid FASTA: no sequences were found.", call. = FALSE)
+    }
+
+    if (length(seqs) < 2) {
+      stop("The FASTA alignment must contain at least two sequences (the reference and one or more aligned sequences).", call. = FALSE)
+    }
+
+    widths <- unique(width(seqs))
+    if (length(widths) != 1) {
+      stop(sprintf(
+        "The uploaded FASTA is not an alignment. Every sequence must have the same length.",
+        paste(widths, collapse = ", ")
+      ), call. = FALSE)
+    }
+
+    if (widths[[1]] == 0) {
+      stop("The FASTA alignment contains an empty sequence.", call. = FALSE)
+    }
+
+    invalid_bases <- grepl("[^ACGTRYSWKMBDHVN?.-]", toupper(as.character(seqs)))
+    if (any(invalid_bases)) {
+      stop("The FASTA alignment contains invalid DNA characters. Only DNA IUPAC bases and alignment gaps (- or ?) are allowed.", call. = FALSE)
+    }
+
+    aln <- tryCatch(
+      read.dna(fasta_file, format = "fasta"),
+      error = function(e) NULL
+    )
+
+    if (is.null(aln)) {
+      stop("The uploaded file could not be parsed as a DNA FASTA alignment.", call. = FALSE)
+    }
+
+    aln
+  }
+  
+    dnabin_rownames <- function(x) {
+      dimnames <- attr(x, "dimnames")
+      if (!is.null(dimnames) && length(dimnames) >= 1 && !is.null(dimnames[[1]])) {
+        return(as.character(dimnames[[1]]))
+      }
+      names <- tryCatch(rownames(x), error = function(e) NULL)
+      if (!is.null(names)) return(as.character(names))
+      rep("", nrow(x))
+    }
   
     f2si<-function (number, rounding=F, digits=ifelse(rounding, NA, 6)) {
       lut <- c(1e-24, 1e-21, 1e-18, 1e-15, 1e-12, 1e-09, 1e-06, 
@@ -160,40 +218,40 @@ server <- function(input, output, session) {
     )
     
     output$example_hot <- renderRHandsontable({
-        data <- fread("name	sequence	type	Institute	gene	set
-Target 1 	CCCTGTGGGTTTTACACTTAA	FWD	Institute X	Orf1b	1
-Target 1	ACGATTGTGCATCAGCTGA	PROBE	Institute X	Orf1b	1
-Target 1 	CCCTGTGGGTTTTACACTTAA	RE	Institute X	Orf1b	1
-Target 2	ACGATTGTGCATCAGCTGA	FWD	Institute X	Orf1b	2
-Target 2 	CCCTGTGGGTTTTACACTTAA	PROBE	Institute X	Orf1b	2
-Target 2	ACGATTGTGCATCAGCTGA	RE	Institute X	Orf1b	2",header=T)
+        data <- fread("Name\tSequence\tType\tOrigin\tGene\tSet
+Target 1 Forward\tCCCTGTGGGTTTTACACTTAA\tFWD\tInstitute X\tOrf1b\t1
+Target 1 Probe\tACGATTGTGCATCAGCTGA\tPROBE\tInstitute X\tOrf1b\t1
+Target 1 Reverse\tCCCTGTGGGTTTTACACTTAA\tRE\tInstitute X\tOrf1b\t1
+Target 2 Forward\tACGATTGTGCATCAGCTGA\tFWD\tInstitute X\tOrf1b\t2
+Target 2 Probe\tCCCTGTGGGTTTTACACTTAA\tPROBE\tInstitute X\tOrf1b\t2
+Target 2 Reverse\tACGATTGTGCATCAGCTGA\tRE\tInstitute X\tOrf1b\t2", header=TRUE)
         rhandsontable(data, readOnly = T)
     })
     
     aln_data <- reactive({
       
-      if (input$example_data & !isTruthy(input$ref_input)) {
-        refs <- read.dna("example_data.fasta", format = "fasta")
+      if (isTRUE(input$example_data) && !isTruthy(input$ref_input)) {
+        refs <- validate_fasta("example_data.fasta")
       } else {
         req(input$ref_input)
-        refs <- read.dna(input$ref_input$datapath, format = "fasta")
+        refs <- validate_fasta(input$ref_input$datapath)
       }
       
       return(refs)
     })
     
     output$refs_table <- renderRHandsontable({
-        refnames <- data.table(fasta_header=rownames(aln_data()))
+        refnames <- data.table(fasta_header=dnabin_rownames(aln_data()))
         rhandsontable(refnames, readOnly = TRUE, height = 600)
     })
     
     output$primer_table <- renderRHandsontable({
       
-      if (input$example_data & !isTruthy(input$primer_input)) {
-        primers <- fread("example_data.csv")
+      if (isTRUE(input$example_data) && !isTruthy(input$primer_input)) {
+        primers <- validate_primer_table("example_data.csv")
       } else {
         req(input$primer_input)
-        primers <- fread(input$primer_input$datapath)
+        primers <- validate_primer_table(input$primer_input$datapath)
       }
       
       rhandsontable(primers, readOnly = TRUE, height = 600)
@@ -215,10 +273,12 @@ Target 2	ACGATTGTGCATCAGCTGA	RE	Institute X	Orf1b	2",header=T)
     primer_positions <- reactive({
       
       #Assume that the first sequence in the file is the reference sequence
-      if (input$example_data & !isTruthy(input$ref_input)) {
+      if (isTRUE(input$example_data) && !isTruthy(input$ref_input)) {
+        validate_fasta("example_data.fasta")
         ref <- readDNAStringSet("example_data.fasta", nrec = 1)
       } else {
         req(input$ref_input)
+        validate_fasta(input$ref_input$datapath)
         ref <- readDNAStringSet(input$ref_input$datapath, nrec = 1)
       }
       
@@ -231,7 +291,7 @@ Target 2	ACGATTGTGCATCAGCTGA	RE	Institute X	Orf1b	2",header=T)
       
       #Generate substitutionmatrix for pairwise alignment
       submat <- matrix(nrow = 16, ncol = 16)
-      submat[1:15,1:15] <- nucleotideSubstitutionMatrix()
+      submat[1:15,1:15] <- pwalign::nucleotideSubstitutionMatrix()
       submat[,16] <- 0
       submat[16,] <- 0
       submat[submat!=0] <- 1
@@ -244,7 +304,7 @@ Target 2	ACGATTGTGCATCAGCTGA	RE	Institute X	Orf1b	2",header=T)
       submat[1:14,15] <- 0.5
       
       #Generate a pairwise alignment of all primers with the reference sequence
-      result <- pairwiseAlignment(patterns, ref, substitutionMatrix = submat,  gapOpening = -1, gapExtension = -1, type = "local")
+      result <- pwalign::pairwiseAlignment(patterns, ref, substitutionMatrix = submat, gapOpening = -1, gapExtension = -1, type = "local")
       result_score <- score(result)
       
       #Determine if there are any misalignments with the reference
@@ -295,16 +355,55 @@ Target 2	ACGATTGTGCATCAGCTGA	RE	Institute X	Orf1b	2",header=T)
     
     find_discrepancies <- reactive({
       primer_ranges <- ranges(Views(primer_positions()))
-      primer_seq <- pattern(primer_positions())
-      
+      primer_seq <- as.character(pattern(primer_positions()))
+
+      primer_data <- hot_to_r(input$primer_table)
+
+      for (n in seq_along(primer_seq)) {
+
+        primer_length <- nchar(primer_seq[n])
+        aligned_length <- width(primer_ranges[n])
+
+        if (primer_length != aligned_length) {
+
+          stop(
+            sprintf(
+              paste0(
+                "Primer '%s' could not be aligned across its full length. ",
+                "The primer contains %d nucleotides, but the aligned ",
+                "region covers only %d positions. ",
+                "Please check the primer sequence and reference alignment."
+              ),
+              primer_data$Name[n],
+              primer_length,
+              aligned_length
+            ),
+            call. = FALSE
+          )
+        }
+      }
+
       basefreq <- req(calculate_basefrequencies())
       
       result <- lapply(seq(length(primer_ranges)), function(n) {
         #Extract the location of the primer from the basefrequency table ignore N's
-        primer_basefreq <- basefreq[start(primer_ranges[n]):end(primer_ranges[n]),-15]
+        primer_basefreq <- basefreq[
+          start(primer_ranges[n]):end(primer_ranges[n]),
+          -15,
+          drop = FALSE
+        ]
+
+        cat("\n---------------------------\n")
+        cat("Primer number:", n, "\n")
+        cat("Primer sequence:", primer_seq[n], "\n")
+        cat("Primer length:", nchar(primer_seq[n]), "\n")
+        cat("Primer range:", as.character(primer_ranges[n]), "\n")
+        cat("Rows in basefreq:", nrow(primer_basefreq), "\n")
+        cat("Columns in basefreq:", ncol(primer_basefreq), "\n")
+        cat("-----------------------------\n")
         
         #Check each nucleotide in the primer for mismatches
-        mismatch <- sapply(seq(width(primer_seq[n])), function(nt) {
+        mismatch <- sapply(seq(nchar(primer_seq[n])), function(nt) {
           primer_nt <- str_sub(primer_seq[n],nt,nt)
           basefreq_nt <- str_to_upper(colnames(primer_basefreq))
           
@@ -312,6 +411,10 @@ Target 2	ACGATTGTGCATCAGCTGA	RE	Institute X	Orf1b	2",header=T)
           mismatches <- !compare_nt(basefreq_nt, rep(primer_nt,ncol(primer_basefreq)))
           
           #Sum up each column of mismatches in the basefrequency table and return true if there is any mismatch
+          cat("Current position:", nt, "\n")
+          cat("Primer nucleotide:", primer_nt, "\n")
+          cat("Mismatch vector:", mismatches, "\n")
+          cat("Contains NA:", anyNA(mismatches), "\n")
           return(sum(primer_basefreq[nt,mismatches])>0)
         })
         
@@ -406,14 +509,14 @@ Target 2	ACGATTGTGCATCAGCTGA	RE	Institute X	Orf1b	2",header=T)
       primer_data <- hot_to_r(input$primer_table)[primer_selected,]
       
       primer_ranges <- ranges(Views(primer_positions()))[primer_selected]
-      primer_seq <- pattern(primer_positions())[primer_selected]
+      primer_seq <- as.character(pattern(primer_positions())[primer_selected])
       
       basefreq <- req(calculate_basefrequencies())
 
       primer_basefreq <- data.table(basefreq[start(primer_ranges):end(primer_ranges),])
       
       if (primer_data$Type=="RE") {
-        primer_seq <- reverseComplement(DNAStringSet(primer_seq))
+        primer_seq <- as.character(reverseComplement(DNAStringSet(primer_seq)))
         colnames(primer_basefreq)[1:14] <- as.character(reverseComplement(DNAStringSet(colnames(primer_basefreq)[1:14])))
         primer_basefreq <- primer_basefreq[rev(seq(nrow(primer_basefreq))),]
       }
@@ -482,10 +585,10 @@ Target 2	ACGATTGTGCATCAGCTGA	RE	Institute X	Orf1b	2",header=T)
         primer_data <- hot_to_r(input$primer_table)[primer_selected,]
         
         primer_ranges <- ranges(Views(primer_positions()))[primer_selected]
-        primer_seq <- pattern(primer_positions())[primer_selected]
+        primer_seq <- as.character(pattern(primer_positions())[primer_selected])
         
-        if (primer_data$Type=="RE") {
-          primer_seq <- reverseComplement(DNAStringSet(primer_seq))
+        if (primer_data$Type == "RE") {
+          primer_seq <- as.character(reverseComplement(DNAStringSet(primer_seq)))
         }
         
         clickData <- select_data$muttable_click
@@ -506,7 +609,12 @@ Target 2	ACGATTGTGCATCAGCTGA	RE	Institute X	Orf1b	2",header=T)
         } else {
           aln_selected <- which(aln_nt==query_nt)
         }
-        
+
+        if (length(aln_selected) == 0) {
+          return(h4("No sequences contain this nucleotide category at the selected position."))
+        }
+
+        aln_names <- dnabin_rownames(aln_seqs)[aln_selected]
         aln_seqs <- apply(as.character(aln_seqs[aln_selected,]), c(1,2), str_to_upper)
         
         add_color <- function(n){
@@ -537,7 +645,7 @@ Target 2	ACGATTGTGCATCAGCTGA	RE	Institute X	Orf1b	2",header=T)
         primer_text <- paste(sapply(str_split(primer_seq,'', simplify = T), add_color), collapse='')
         
         aln_text <- sapply(aln_data, function(x) paste(start(primer_ranges), x, end(primer_ranges), sep="\t"))
-        aln_text <- paste(aln_text, rownames(aln_seqs), sep="\t")
+        aln_text <- paste(aln_text, aln_names, sep="\t")
         
         HTML(
             paste0(
@@ -560,6 +668,69 @@ Target 2	ACGATTGTGCATCAGCTGA	RE	Institute X	Orf1b	2",header=T)
         file.copy("www/gisaid_hcov-19_acknowledgement_table.pdf", file)
       }
     )
+    
+    validate_primer_table <- function(primer_file) {
+      if (is.null(primer_file) || !nzchar(primer_file) || !file.exists(primer_file)) {
+        stop("Please upload an existing primer CSV file.", call. = FALSE)
+      }
+
+      primers <- tryCatch(
+        fread(primer_file),
+        error = function(e) NULL
+      )
+
+      if (is.null(primers) || nrow(primers) == 0) {
+        stop("The uploaded primer file is empty or is not valid comma-separated data.", call. = FALSE)
+      }
+
+      required_columns <- c("Name", "Sequence", "Type", "Origin", "Gene", "Set")
+      missing_columns <- setdiff(required_columns, names(primers))
+      if (length(missing_columns) > 0) {
+        stop(sprintf(
+          "The primer file is missing required column(s): %s.",
+          paste(missing_columns, collapse = ", ")
+        ), call. = FALSE)
+      }
+
+      primers[, Sequence := str_trim(as.character(Sequence))]
+      primers[, Type := str_to_upper(str_trim(as.character(Type)))]
+
+      missing_values <- apply(primers[, .SD, .SDcols = required_columns], 1, function(row) {
+        any(is.na(row) | !nzchar(row))
+      })
+      if (any(missing_values)) {
+        stop(sprintf(
+          "The primer file has missing values in row(s): %s. Every required column must contain a value.",
+          paste(which(missing_values), collapse = ", ")
+        ), call. = FALSE)
+      }
+
+      invalid_types <- setdiff(unique(primers$Type), c("FWD", "RE", "PROBE"))
+      if (length(invalid_types) > 0) {
+        stop(sprintf(
+          "Invalid primer Type value(s): %s. Allowed values are FWD, RE, and PROBE.",
+          paste(invalid_types, collapse = ", ")
+        ), call. = FALSE)
+      }
+
+      invalid_sequences <- grepl("[^ACGTRYSWKMBDHVN]", toupper(primers$Sequence))
+      if (any(invalid_sequences)) {
+        stop(sprintf(
+          "Invalid DNA sequence(s) in row(s): %s. Primer sequences may contain only DNA IUPAC bases (A, C, G, T, R, Y, S, W, K, M, B, V, H, D, N).",
+          paste(which(invalid_sequences), collapse = ", ")
+        ), call. = FALSE)
+      }
+
+      if (anyDuplicated(primers$Name)) {
+        duplicates <- unique(primers$Name[duplicated(primers$Name)])
+        stop(sprintf(
+          "Primer names must be unique. Duplicate Name value(s): %s.",
+          paste(duplicates, collapse = ", ")
+        ), call. = FALSE)
+      }
+
+      primers
+    }
 }
 
 # Run the application 

@@ -1,0 +1,6 @@
+Name,Sequence,Type,Origin,Gene,Set
+Target 1 Forward,CCCTGTGGGTTTTACACTTAA,FWD,Institute X,Orf1b,1
+Target 1 Probe,ACGATTGTGCATCAGCTGA,PROBE,Institute X,Orf1b,1
+Target 1 Reverse,CCCTGTGGGTTTTACACTTAA,RE,Institute X,Orf1b,1
+Target 2 Forward,ACGATTGTGCATCAGCTGA,FWD,Institute Y,Orf1b,2
+Target 2 Probe,CCCTGTGGGTTTTACACTTAA,PROBE,Institute Y,Orf1b,2
